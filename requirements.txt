@@ -1,0 +1,16 @@
+# Dependencies for Grid Trading Bot
+# Tested with Python 3.13.3 on Windows
+# Note: pandas 2.2.0+ required for Python 3.13 support (pre-built wheels available)
+
+python-binance>=1.0.19
+pandas>=2.2.0
+pandas-ta>=0.3.14b0
+python-dotenv>=1.0.0
+
+# Successfully tested versions:
+# python-binance==1.0.32
+# pandas==2.3.3
+# pandas-ta==0.4.71b0
+# numpy==2.2.6 (auto-installed as dependency)
+# numba==0.61.2 (auto-installed as dependency of pandas-ta)
+
