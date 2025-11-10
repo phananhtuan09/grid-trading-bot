@@ -10,6 +10,7 @@ import logging
 import signal
 import time
 from binance.client import Client
+from binance.exceptions import BinanceAPIException
 from utils import (
     setup_logging,
     get_api_credentials,
@@ -63,6 +64,98 @@ class GridTradingBot:
         if self.grid_trader:
             self.grid_trader.stop()
     
+    def _validate_api_access(self, testnet: bool = False) -> None:
+        """
+        Perform a quick signed-endpoint call to validate API key permissions early.
+        Raises with a clear message on common -2015 issues.
+        """
+        try:
+            # Signed endpoint; verifies API key validity and spot trading permission
+            # A generous recvWindow reduces timing issues on some environments
+            self.client.get_account(recvWindow=60000)
+            self.logger.info("API key validated: account access OK")
+        except BinanceAPIException as e:
+            if getattr(e, "code", None) == -2015:
+                env_name = "TESTNET" if testnet else "MAINNET"
+                self.logger.error(
+                    "API validation failed (-2015 Invalid API-key/IP/permissions). "
+                    f"Environment: {env_name}. Please verify:\n"
+                    "- You are using a key generated for the same environment (Testnet vs Mainnet)\n"
+                    "- The key has 'Enable Spot Trading' permission enabled\n"
+                    "- The key/secret are correct (no extra spaces/newlines)\n"
+                    "- If applicable, your current IP is allowed for the key"
+                )
+                raise
+            # Re-raise other Binance errors for visibility
+            self.logger.error(f"Binance API error during validation: {e}")
+            raise
+        except Exception as e:
+            # Any unexpected issue should surface early
+            self.logger.error(f"Unexpected error during API validation: {e}")
+            raise
+    
+    def _debug_connectivity_and_auth(self, testnet: bool = False) -> None:
+        """
+        Deep diagnostics to pinpoint -2015 or connectivity causes.
+        Controlled by config flag: main.debug_auth=true
+        """
+        env_name = "TESTNET" if testnet else "MAINNET"
+        try:
+            # Show environment and base endpoints in logs
+            api_url = getattr(self.client, "API_URL", None)
+            sapi_url = getattr(self.client, "SAPI_URL", None)
+            self.logger.info(f"[DEBUG AUTH] Environment: {env_name}")
+            self.logger.info(f"[DEBUG AUTH] API_URL: {api_url}")
+            if sapi_url:
+                self.logger.info(f"[DEBUG AUTH] SAPI_URL: {sapi_url}")
+        except Exception:
+            pass
+        
+        # Step 1: Public ping (no auth)
+        try:
+            self.client.ping()
+            self.logger.info("[DEBUG AUTH] Public ping OK")
+        except Exception as e:
+            self.logger.error(f"[DEBUG AUTH] Public ping FAILED: {e}")
+            return
+        
+        # Step 2: Public server time (no auth) and check offset
+        try:
+            server_time_resp = self.client.get_server_time()
+            server_time = server_time_resp.get("serverTime")
+            self.logger.info(f"[DEBUG AUTH] Server time OK: {server_time}")
+        except Exception as e:
+            self.logger.error(f"[DEBUG AUTH] Server time FAILED: {e}")
+            return
+        
+        # Step 3: Public exchangeInfo on a common symbol
+        try:
+            _ = self.client.get_symbol_info("BTCUSDT")
+            self.logger.info("[DEBUG AUTH] exchangeInfo(BTCUSDT) OK")
+        except Exception as e:
+            self.logger.warning(f"[DEBUG AUTH] exchangeInfo(BTCUSDT) issue (not fatal): {e}")
+        
+        # Step 4: Signed endpoint to validate key/permissions
+        try:
+            self.client.get_account(recvWindow=60000)
+            self.logger.info("[DEBUG AUTH] Signed get_account OK -> API key and permissions look valid")
+        except BinanceAPIException as e:
+            code = getattr(e, "code", None)
+            msg = getattr(e, "message", str(e))
+            if code == -2015:
+                self.logger.error(
+                    "[DEBUG AUTH] -2015 Invalid API-key/IP/permissions. Likely causes:\n"
+                    "- Testnet key used on Mainnet or vice versa\n"
+                    "- 'Enable Spot Trading' not enabled for this key\n"
+                    "- IP restriction not allowing this IP\n"
+                    "- Key/secret copied with hidden whitespace/newlines\n"
+                    f"Detail: {msg}"
+                )
+            else:
+                self.logger.error(f"[DEBUG AUTH] Signed get_account FAILED (code={code}): {msg}")
+        except Exception as e:
+            self.logger.error(f"[DEBUG AUTH] Signed get_account unexpected error: {e}")
+    
     def _initialize_client(self, testnet: bool = False) -> None:
         """
         Initialize Binance API client.
@@ -71,32 +164,42 @@ class GridTradingBot:
             testnet: If True, use Binance Testnet API
         """
         try:
-            api_key, api_secret = get_api_credentials()
+            api_key, api_secret = get_api_credentials(use_testnet=testnet)
             
             if testnet:
-                # Use Binance Testnet
-                # Note: For Spot trading, testnet endpoint is https://testnet.binance.vision/api
-                # python-binance may not support testnet=True for spot, so we use base_url
-                try:
-                    # Try using testnet parameter first
-                    self.client = Client(
-                        api_key=api_key,
-                        api_secret=api_secret,
-                        testnet=True
-                    )
-                    self.logger.info("Using Binance TESTNET API (testnet=True)")
-                except:
-                    # Fallback to base_url if testnet parameter doesn't work
-                    self.client = Client(
-                        api_key=api_key,
-                        api_secret=api_secret,
-                        base_url="https://testnet.binance.vision/api"
-                    )
-                    self.logger.info("Using Binance TESTNET API (base_url)")
+                # Use Binance Spot Testnet
+                self.client = Client(
+                    api_key=api_key,
+                    api_secret=api_secret
+                )
+                # Explicitly route all Spot endpoints to the testnet host
+                self.client.API_URL = "https://testnet.binance.vision/api"
+                self.client.WAPI_URL = "https://testnet.binance.vision/wapi"
+                self.client.SAPI_URL = "https://testnet.binance.vision/sapi"
+                self.logger.info(f"Using Binance TESTNET API (base: {self.client.API_URL})")
             else:
                 # Use Binance Mainnet (default)
                 self.client = Client(api_key, api_secret)
                 self.logger.info("Using Binance MAINNET API")
+            
+            # Sync local timestamp offset with Binance server to avoid -1021 errors
+            try:
+                server_time = self.client.get_server_time().get("serverTime")
+                if server_time:
+                    local_time_ms = int(time.time() * 1000)
+                    offset = int(server_time) - local_time_ms
+                    # Compatible with various python-binance versions
+                    try:
+                        self.client.timestamp_offset = offset
+                    except Exception:
+                        pass
+                    try:
+                        Client.TIME_OFFSET = offset  # type: ignore[attr-defined]
+                    except Exception:
+                        pass
+                    self.logger.info(f"Synchronized time offset with Binance: {offset} ms")
+            except Exception as e:
+                self.logger.warning(f"Could not synchronize server time: {e}")
             
             # Test connection
             self.client.ping()
@@ -157,6 +260,8 @@ class GridTradingBot:
         try:
             # Initialize client
             self._initialize_client(testnet=testnet)
+            # Validate API key & permissions early (fail fast with clear guidance)
+            self._validate_api_access(testnet=testnet)
             
             # Load state
             self.state = load_state("state.json")
@@ -296,19 +401,44 @@ class GridTradingBot:
                         grid_config = dict(self.config["grid"])
                         grid_count = int(grid_config.get("grid_count", 30))
                         
-                        # Verify account balance
-                        account = self.client.get_account()
+                        # Verify account balance (skip if Testnet and API has permission issues)
                         usdt_balance = 0.0
-                        for balance in account["balances"]:
-                            if balance["asset"] == "USDT":
-                                usdt_balance = float(balance["free"])
-                                break
-                        
-                        total_capital = float(risk_config.get("total_capital", 1000))
-                        if usdt_balance < total_capital:
-                            self.logger.warning(
-                                f"Insufficient balance: {usdt_balance:.2f} USDT < {total_capital:.2f} USDT"
-                            )
+                        try:
+                            account = self.client.get_account(recvWindow=60000)
+                            for balance in account["balances"]:
+                                if balance["asset"] == "USDT":
+                                    usdt_balance = float(balance["free"])
+                                    break
+                            
+                            total_capital = float(risk_config.get("total_capital", 1000))
+                            if usdt_balance < total_capital:
+                                self.logger.warning(
+                                    f"Insufficient balance: {usdt_balance:.2f} USDT < {total_capital:.2f} USDT"
+                                )
+                        except BinanceAPIException as e:
+                            if getattr(e, "code", None) == -2015:
+                                self.logger.error(
+                                    "Binance API returned code -2015 (Invalid API-key/IP/permissions) when fetching "
+                                    "account data. Please confirm that your Testnet API key is correct, has 'Enable Spot "
+                                    "Trading' permission enabled, and is whitelisted for your current IP if required."
+                                )
+                                raise
+                            
+                            if testnet:
+                                self.logger.warning(
+                                    f"Could not verify account balance due to Binance API error: {e}. Continuing anyway..."
+                                )
+                            else:
+                                self.logger.error(f"Error getting account balance: {e}")
+                                raise
+                        except Exception as e:
+                            if testnet:
+                                self.logger.warning(
+                                    f"Unexpected error verifying account balance on testnet: {e}. Continuing anyway..."
+                                )
+                            else:
+                                self.logger.error(f"Error getting account balance: {e}")
+                                raise
                         
                         # Initialize grid trader if not already running
                         if not grid_trader and current_trading_pair:

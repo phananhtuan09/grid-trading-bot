@@ -11,6 +11,7 @@ from binance.client import Client
 from binance.exceptions import BinanceAPIException, BinanceOrderException
 from utils import retry_api_call, save_state, check_stop_signal
 from risk_manager import RiskManager
+from decimal import Decimal, ROUND_DOWN, getcontext
 
 
 class GridTrader:
@@ -88,6 +89,14 @@ class GridTrader:
             if not symbol_info:
                 raise ValueError(f"Symbol {self.trading_pair} not found")
             
+            # Initialize defaults
+            self.min_qty = 0.0
+            self.max_qty = 0.0
+            self.step_size = 0.0
+            self.min_price = 0.0
+            self.tick_size = 0.0
+            self.min_notional = 10.0  # Default minimum notional (10 USDT)
+            
             # Extract filters
             for filter_item in symbol_info["filters"]:
                 if filter_item["filterType"] == "LOT_SIZE":
@@ -99,6 +108,9 @@ class GridTrader:
                     self.tick_size = float(filter_item["tickSize"])
                 elif filter_item["filterType"] == "MIN_NOTIONAL":
                     self.min_notional = float(filter_item["minNotional"])
+                elif filter_item["filterType"] == "NOTIONAL":
+                    # Some symbols use NOTIONAL instead of MIN_NOTIONAL
+                    self.min_notional = float(filter_item.get("minNotional", filter_item.get("notional", 10.0)))
             
             self.logger.info(
                 f"Symbol info: min_qty={self.min_qty}, step_size={self.step_size}, "
@@ -110,22 +122,38 @@ class GridTrader:
             raise
     
     def _round_quantity(self, quantity: float) -> float:
-        """Round quantity to symbol's step size."""
+        """Round quantity to symbol's step size using Decimal and floor to step."""
         if quantity < self.min_qty:
             return self.min_qty
         
-        # Round to step size
-        precision = len(str(self.step_size).split('.')[-1].rstrip('0'))
-        rounded = round(quantity / self.step_size) * self.step_size
-        
-        return max(self.min_qty, min(rounded, self.max_qty))
+        # Use Decimal for precise step rounding
+        getcontext().prec = 28
+        step = Decimal(str(self.step_size))
+        qty = Decimal(str(quantity))
+        # Floor to step size: floor(qty / step) * step
+        steps = (qty / step).to_integral_value(rounding=ROUND_DOWN)
+        rounded = steps * step
+        # Clamp to bounds
+        rounded_f = float(rounded)
+        return max(self.min_qty, min(rounded_f, self.max_qty))
+
+    def _format_quantity(self, quantity: float) -> str:
+        """Format quantity string matching step_size precision to avoid extra decimals."""
+        step_str = f"{self.step_size:.10f}".rstrip('0').rstrip('.')
+        if '.' in step_str:
+            precision = len(step_str.split('.')[1])
+        else:
+            precision = 0
+        return f"{quantity:.{precision}f}"
     
     def _round_price(self, price: float) -> float:
-        """Round price to symbol's tick size."""
-        precision = len(str(self.tick_size).split('.')[-1].rstrip('0'))
-        rounded = round(price / self.tick_size) * self.tick_size
-        
-        return max(self.min_price, rounded)
+        """Round price to symbol's tick size using Decimal and floor to tick."""
+        getcontext().prec = 28
+        tick = Decimal(str(self.tick_size))
+        pr = Decimal(str(price))
+        steps = (pr / tick).to_integral_value(rounding=ROUND_DOWN)
+        rounded = steps * tick
+        return max(self.min_price, float(rounded))
     
     def _calculate_grid_levels(self) -> List[float]:
         """Calculate grid price levels."""
@@ -170,13 +198,15 @@ class GridTrader:
                 )
                 return None
             
+            # Format quantity as string to avoid floating precision issues on API side
             order = self.client.create_order(
                 symbol=self.trading_pair,
                 side=side,
                 type="LIMIT",
                 timeInForce="GTC",
-                quantity=quantity,
-                price=price
+                quantity=self._format_quantity(quantity),
+                price=price,
+                recvWindow=60000
             )
             
             self.logger.info(
@@ -188,6 +218,14 @@ class GridTrader:
         except BinanceOrderException as e:
             self.logger.error(f"Order error: {e}")
             return None
+        except BinanceAPIException as e:
+            if getattr(e, "code", None) == -2015:
+                self.logger.error(
+                    "Binance API rejected the order with code -2015 (Invalid API-key/IP/permissions). "
+                    "Please verify that your Binance Testnet API key has 'Enable Spot Trading' permission "
+                    "and that you are using the Testnet key/secret."
+                )
+            raise
         except Exception as e:
             self.logger.error(f"Error placing order: {e}")
             raise
@@ -204,7 +242,7 @@ class GridTrader:
             True if successful, False otherwise
         """
         try:
-            self.client.cancel_order(symbol=self.trading_pair, orderId=order_id)
+            self.client.cancel_order(symbol=self.trading_pair, orderId=order_id, recvWindow=60000)
             self.logger.info(f"Order cancelled: {order_id}")
             return True
         except Exception as e:
@@ -215,7 +253,7 @@ class GridTrader:
     def _get_open_orders(self) -> List[Dict]:
         """Get all open orders for the trading pair."""
         try:
-            orders = self.client.get_open_orders(symbol=self.trading_pair)
+            orders = self.client.get_open_orders(symbol=self.trading_pair, recvWindow=60000)
             return orders
         except Exception as e:
             self.logger.error(f"Error getting open orders: {e}")
@@ -492,6 +530,17 @@ class GridTrader:
                 # Save state periodically
                 if loop_count % 10 == 0:
                     save_state(self.state)
+                    # Periodic PnL summary
+                    try:
+                        stats = self.risk_manager.get_performance_stats()
+                        self.logger.info(
+                            f"PnL summary: Total PnL={stats['total_pnl']:.4f} USDT, "
+                            f"Fees={stats['total_fees']:.4f} USDT, "
+                            f"Trades={stats['trade_count']}, "
+                            f"Balance={stats['current_balance']:.2f} USDT"
+                        )
+                    except Exception as e:
+                        self.logger.warning(f"Could not compute PnL summary: {e}")
                 
                 # Sleep to avoid rate limits
                 time.sleep(2)  # Check every 2 seconds

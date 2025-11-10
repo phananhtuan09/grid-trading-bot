@@ -31,13 +31,23 @@ pip install -r requirements.txt
 Tạo file `.env` hoặc set biến môi trường:
 
 ```bash
-# Windows
-set BINANCE_API_KEY=your_api_key_here
-set BINANCE_API_SECRET=your_api_secret_here
+# Windows (PowerShell)
+setx BINANCE_API_KEY your_live_api_key
+setx BINANCE_API_SECRET your_live_api_secret
+setx BINANCE_TESTNET_API_KEY your_testnet_api_key
+setx BINANCE_TESTNET_API_SECRET your_testnet_api_secret
+
+# Windows (Command Prompt for current session)
+set BINANCE_API_KEY=your_live_api_key
+set BINANCE_API_SECRET=your_live_api_secret
+set BINANCE_TESTNET_API_KEY=your_testnet_api_key
+set BINANCE_TESTNET_API_SECRET=your_testnet_api_secret
 
 # Linux/Mac
-export BINANCE_API_KEY=your_api_key_here
-export BINANCE_API_SECRET=your_api_secret_here
+export BINANCE_API_KEY=your_live_api_key
+export BINANCE_API_SECRET=your_live_api_secret
+export BINANCE_TESTNET_API_KEY=your_testnet_api_key
+export BINANCE_TESTNET_API_SECRET=your_testnet_api_secret
 ```
 
 3. **Cấu hình bot:**
@@ -71,11 +81,16 @@ python main.py
 
 2. **Cấu hình API keys:**
 
-   - Set biến môi trường với Testnet API keys:
+   - Set biến môi trường với Testnet API keys (không dùng API key Live):
 
    ```bash
-   set BINANCE_API_KEY=your_testnet_api_key
-   set BINANCE_API_SECRET=your_testnet_api_secret
+   # Windows (Command Prompt)
+   set BINANCE_TESTNET_API_KEY=your_testnet_api_key
+   set BINANCE_TESTNET_API_SECRET=your_testnet_api_secret
+
+   # Linux/Mac
+   export BINANCE_TESTNET_API_KEY=your_testnet_api_key
+   export BINANCE_TESTNET_API_SECRET=your_testnet_api_secret
    ```
 
 3. **Cấu hình `config.ini`:**
@@ -91,7 +106,10 @@ python main.py
 python main.py
 ```
 
-**Lưu ý:** TESTNET mode sử dụng Binance Testnet API - không dùng tiền thật, an toàn để test!
+**Lưu ý:** TESTNET mode sử dụng Binance Testnet API (`https://testnet.binance.vision`) với API key testnet riêng biệt. Nếu bạn gặp lỗi `code=-2015`, hãy kiểm tra lại rằng:
+- Đã set biến môi trường `BINANCE_TESTNET_API_KEY` và `BINANCE_TESTNET_API_SECRET`
+- Trên trang quản lý API key của Binance Testnet, bật quyền **Enable Spot Trading** cho key đó
+- Bạn đang sử dụng đúng cặp giao dịch được hỗ trợ trên testnet
 
 ## Cấu hình
 

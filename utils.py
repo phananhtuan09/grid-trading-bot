@@ -198,10 +198,13 @@ def check_stop_signal(stop_file: str = "stop.txt") -> bool:
     return os.path.exists(stop_file)
 
 
-def get_api_credentials() -> Tuple[str, str]:
+def get_api_credentials(use_testnet: bool = False) -> Tuple[str, str]:
     """
     Get API credentials from environment variables or .env file.
     Priority: environment variables > .env file
+    
+    Args:
+        use_testnet: When True, load credentials for Binance Testnet.
     
     Returns:
         Tuple of (api_key, api_secret)
@@ -216,19 +219,46 @@ def get_api_credentials() -> Tuple[str, str]:
     except ImportError:
         pass  # python-dotenv not installed, continue with env vars only
     
-    api_key = os.getenv("BINANCE_API_KEY")
-    api_secret = os.getenv("BINANCE_API_SECRET")
+    logger = logging.getLogger("GridTradingBot")
+    
+    if use_testnet:
+        api_key = os.getenv("BINANCE_TESTNET_API_KEY")
+        api_secret = os.getenv("BINANCE_TESTNET_API_SECRET")
+        
+        if not api_key or not api_secret:
+            logger.error(
+                "Missing Binance Testnet credentials. Please set BINANCE_TESTNET_API_KEY and "
+                "BINANCE_TESTNET_API_SECRET for TESTNET mode."
+            )
+            raise ValueError(
+                "Testnet credentials not found. Please set BINANCE_TESTNET_API_KEY and "
+                "BINANCE_TESTNET_API_SECRET in your environment variables or .env file."
+            )
+    else:
+        api_key = os.getenv("BINANCE_API_KEY")
+        api_secret = os.getenv("BINANCE_API_SECRET")
     
     if not api_key or not api_secret:
         raise ValueError(
-            "API credentials not found. Please set BINANCE_API_KEY and BINANCE_API_SECRET in:\n"
-            "  1. Environment variables, OR\n"
-            "  2. .env file in the project root directory\n"
-            "\n"
-            "Example .env file content:\n"
-            "  BINANCE_API_KEY=your_api_key_here\n"
-            "  BINANCE_API_SECRET=your_api_secret_here"
+            "API credentials not found. Please set the required Binance API credentials in environment "
+            "variables or a .env file.\n"
+            "Required variables:\n"
+            "  - BINANCE_API_KEY & BINANCE_API_SECRET for LIVE mode\n"
+            "  - BINANCE_TESTNET_API_KEY & BINANCE_TESTNET_API_SECRET for TESTNET mode"
         )
+    
+    # Normalize credentials to avoid trailing spaces/newlines issues
+    api_key = api_key.strip()
+    api_secret = api_secret.strip()
+    
+    # Safe debug: log which mode and a masked fingerprint of the key being used
+    try:
+        masked = f"...{api_key[-6:]}" if len(api_key) >= 6 else "***"
+        mode_label = "TESTNET" if use_testnet else "LIVE"
+        logger.info(f"Loaded {mode_label} API key (masked): {masked}")
+    except Exception:
+        # Do not fail on logging issues
+        pass
     
     return api_key, api_secret
 
